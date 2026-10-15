@@ -1,7 +1,6 @@
 #include <support/threadHarness.h>
 
-#include <cstdlib>
-#include <iostream>
+#include <chrono>
 
 namespace sscl::tests {
 
@@ -13,6 +12,10 @@ struct DedicatedIoThread::StartupState
 	std::exception_ptr startupException;
 	bool allowInitialization = false;
 	bool initialized = false;
+	/* Set by requestStop before io_context::stop(). Checked around restart()
+	 * so a late restart cannot clear a stop that already raced in.
+	 */
+	bool stopRequested = false;
 };
 
 namespace {
@@ -39,15 +42,27 @@ void runDedicatedThread(
 	{
 		args.usableBeforeJolt.initializeTls();
 
+		/* restart() before publishing initialized: waitUntilInitialized()
+		 * returning must mean restart already happened, so a later stop()
+		 * cannot be wiped by a restart that still races after the publish.
+		 */
+		args.usableBeforeJolt.getIoContext().restart();
+
 		{
 			std::lock_guard<std::mutex> guard(state->mutex);
+			if (state->stopRequested)
+			{
+				/* stop() won the race against restart(); re-apply so run()
+				 * returns instead of blocking forever.
+				 */
+				args.usableBeforeJolt.getIoContext().stop();
+			}
 			state->osThreadId = std::this_thread::get_id();
 			state->initialized = true;
 		}
 
 		state->condition.notify_all();
 
-		args.usableBeforeJolt.getIoContext().restart();
 		args.usableBeforeJolt.getIoContext().run();
 	}
 	catch (...)
@@ -175,6 +190,11 @@ void DedicatedIoThread::stopAndJoin()
 void DedicatedIoThread::requestStop()
 {
 	if (!thread) { return; }
+
+	{
+		std::lock_guard<std::mutex> guard(startupState->mutex);
+		startupState->stopRequested = true;
+	}
 
 	releaseStartupBarrier();
 	thread->getIoContext().stop();
