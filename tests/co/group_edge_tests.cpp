@@ -779,6 +779,7 @@ CallerDriver groupMemberRunsOnCalleeAndAwaitResumesOnCaller(
 	group.add(memberInvoker);
 
 	auto awaitFirst = group.getAwaitFirstSettlementInvoker();
+	trace.recordConstructionThread();
 	auto [firstDescriptor, allAfterFirst] = co_await awaitFirst;
 	trace.recordAwaitResumeThread();
 
@@ -788,6 +789,82 @@ CallerDriver groupMemberRunsOnCalleeAndAwaitResumesOnCaller(
 
 	if (allAfterFirst.size() != 1) {
 		throw std::runtime_error("cross-thread group trace count mismatch");
+	}
+
+	co_return;
+}
+
+/** Viral members settle on callee; await-all must resume on the co_awaiting
+ * caller thread (io_context captured at await_suspend, not settlement getSelf).
+ */
+CallerDriver groupAwaitAllAfterViralMembersResumesOnCaller(
+	std::exception_ptr &exceptionPtr,
+	std::function<void()> completion,
+	sscl::tests::CrossThreadTrace &trace)
+{
+	(void)exceptionPtr;
+	(void)completion;
+
+	sscl::co::Group group;
+	CalleeIntInvoker slowMember = waitRecordThreadAndReturnLabel(
+		delayMediumMs,
+		trace);
+	CalleeIntInvoker fastMember = waitAndReturnLabel(delayShortMs);
+	group.add(slowMember);
+	group.add(fastMember);
+
+	auto awaitAll = group.getAwaitAllSettlementsInvoker();
+	trace.recordConstructionThread();
+	auto &allDescriptors = co_await awaitAll;
+	trace.recordAwaitResumeThread();
+
+	if (allDescriptors.size() != 2) {
+		throw std::runtime_error("await-all viral affinity count mismatch");
+	}
+
+	co_return;
+}
+
+/** Both await-first and a following await-all must resume on the caller. */
+CallerDriver groupAwaitFirstThenAwaitAllBothResumeOnCaller(
+	std::exception_ptr &exceptionPtr,
+	std::function<void()> completion,
+	sscl::tests::CrossThreadTrace &firstAwaitTrace,
+	sscl::tests::CrossThreadTrace &awaitAllTrace)
+{
+	(void)exceptionPtr;
+	(void)completion;
+
+	sscl::co::Group group;
+	CalleeIntInvoker slowMember = waitRecordThreadAndReturnLabel(
+		delayMediumMs,
+		firstAwaitTrace);
+	CalleeIntInvoker fastMember = waitAndReturnLabel(delayShortMs);
+	group.add(slowMember);
+	group.add(fastMember);
+
+	auto awaitFirst = group.getAwaitFirstSettlementInvoker();
+	firstAwaitTrace.recordConstructionThread();
+	auto [firstDescriptor, settlementsAfterFirst] = co_await awaitFirst;
+	firstAwaitTrace.recordAwaitResumeThread();
+
+	sscl::tests::requireCompletedIntSettlement<CalleeIntInvoker>(
+		firstDescriptor,
+		delayShortMs);
+
+	if (settlementsAfterFirst.size() != 2) {
+		throw std::runtime_error(
+			"await-first-then-all settlement count mismatch");
+	}
+
+	auto awaitAll = group.getAwaitAllSettlementsInvoker();
+	awaitAllTrace.recordConstructionThread();
+	auto &allDescriptors = co_await awaitAll;
+	awaitAllTrace.recordAwaitResumeThread();
+
+	if (allDescriptors.size() != 2) {
+		throw std::runtime_error(
+			"await-first-then-all await-all count mismatch");
 	}
 
 	co_return;
@@ -868,9 +945,65 @@ TEST_F(GroupEdgeTest, SuspendingMemberRunsOnCalleeAndAwaitResumesOnCaller)
 				trace);
 		});
 
+	EXPECT_EQ(trace.constructionThread(), threads.caller().osThreadId());
 	EXPECT_EQ(trace.calleeExecutionThread(), threads.callee().osThreadId());
 	EXPECT_EQ(trace.awaitResumeThread(), threads.caller().osThreadId());
+	EXPECT_EQ(trace.constructionThread(), trace.awaitResumeThread());
 	EXPECT_NE(trace.calleeExecutionThread(), trace.awaitResumeThread());
+}
+
+TEST_F(GroupEdgeTest, AwaitAllAfterViralMembersResumesOnCaller)
+{
+	sscl::tests::CrossThreadTrace trace;
+
+	runScenario(
+		[&trace](
+			std::exception_ptr &exceptionPtr,
+			std::function<void()> completion)
+		{
+			return groupAwaitAllAfterViralMembersResumesOnCaller(
+				exceptionPtr,
+				std::move(completion),
+				trace);
+		});
+
+	EXPECT_EQ(trace.constructionThread(), threads.caller().osThreadId());
+	EXPECT_EQ(trace.calleeExecutionThread(), threads.callee().osThreadId());
+	EXPECT_EQ(trace.awaitResumeThread(), threads.caller().osThreadId());
+	EXPECT_EQ(trace.constructionThread(), trace.awaitResumeThread());
+	EXPECT_NE(trace.calleeExecutionThread(), trace.awaitResumeThread());
+}
+
+TEST_F(GroupEdgeTest, AwaitFirstThenAwaitAllBothResumeOnCaller)
+{
+	sscl::tests::CrossThreadTrace firstAwaitTrace;
+	sscl::tests::CrossThreadTrace awaitAllTrace;
+
+	runScenario(
+		[&firstAwaitTrace, &awaitAllTrace](
+			std::exception_ptr &exceptionPtr,
+			std::function<void()> completion)
+		{
+			return groupAwaitFirstThenAwaitAllBothResumeOnCaller(
+				exceptionPtr,
+				std::move(completion),
+				firstAwaitTrace,
+				awaitAllTrace);
+		});
+
+	const std::thread::id callerId = threads.caller().osThreadId();
+	const std::thread::id calleeId = threads.callee().osThreadId();
+
+	EXPECT_EQ(firstAwaitTrace.constructionThread(), callerId);
+	EXPECT_EQ(firstAwaitTrace.awaitResumeThread(), callerId);
+	EXPECT_EQ(firstAwaitTrace.calleeExecutionThread(), calleeId);
+	EXPECT_NE(firstAwaitTrace.calleeExecutionThread(),
+		firstAwaitTrace.awaitResumeThread());
+
+	EXPECT_EQ(awaitAllTrace.constructionThread(), callerId);
+	EXPECT_EQ(awaitAllTrace.awaitResumeThread(), callerId);
+	EXPECT_EQ(awaitAllTrace.constructionThread(),
+		awaitAllTrace.awaitResumeThread());
 }
 
 TEST_F(GroupEdgeTest, NonViralVoidGroupTemplateInstantiates)
