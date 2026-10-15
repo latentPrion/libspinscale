@@ -279,8 +279,11 @@ public:
 		}
 
 		occupancy.holderHolds.store(false, std::memory_order_release);
-		releaseHandle.release();
+		/* Publish released before unlock so a waiter that acquires in the
+		 * unlock wake window cannot observe holderReleased==false.
+		 */
 		occupancy.holderReleased.store(true, std::memory_order_release);
+		releaseHandle.release();
 		co_return;
 	}
 
@@ -307,6 +310,17 @@ public:
 		QutexOccupancy &occupancy)
 	{
 		co_await sscl::co::getYieldInvoker();
+		/* Group::add starts viral members asynchronously, so yielding once is
+		 * not enough to order against the holder. Wait until the holder has
+		 * either claimed the lock or published release before contending.
+		 */
+		while (
+			!occupancy.holderHolds.load(std::memory_order_acquire)
+			&& !occupancy.holderReleased.load(std::memory_order_acquire))
+		{
+			co_await sscl::co::getYieldInvoker();
+		}
+
 		auto releaseHandle =
 			co_await lock.getAcquireInvocationAndSuspensionPolicy();
 		if (!occupancy.holderReleased.load(std::memory_order_acquire))
@@ -329,8 +343,10 @@ public:
 			co_await lock.getAcquireInvocationAndSuspensionPolicy();
 		occupancy.holderHolds.store(true, std::memory_order_release);
 		occupancy.holderHolds.store(false, std::memory_order_release);
-		releaseHandle.release();
+		/* Same publish-before-unlock ordering as holdLockYieldThenRelease.
+		 */
 		occupancy.holderReleased.store(true, std::memory_order_release);
+		releaseHandle.release();
 		co_await sscl::co::getYieldInvoker();
 		co_return;
 	}
@@ -349,9 +365,12 @@ public:
 		CalleeViralInvoker<void> waiter =
 			acquireAfterContenderHolds(lock, occupancy);
 		sscl::co::Group group;
+		/* Holder first so it owns the CoQutex before the waiter contends.
+		 */
 		group.add(holder);
 		group.add(waiter);
 		(void)co_await group.getAwaitAllSettlementsInvoker();
+		group.checkForAndReThrowGroupExceptions();
 		co_return;
 	}
 
@@ -368,9 +387,14 @@ public:
 		CalleeViralInvoker<void> holder =
 			holdLockYieldThenRelease(lock, occupancy);
 		sscl::co::Group group;
-		group.add(waiter);
+		/* Same holder-first start order: add() starts members immediately, so
+		 * adding the waiter first let its post-yield acquire win the free lock
+		 * before the holder ever ran (holderReleased stayed false).
+		 */
 		group.add(holder);
+		group.add(waiter);
 		(void)co_await group.getAwaitAllSettlementsInvoker();
+		group.checkForAndReThrowGroupExceptions();
 		co_return;
 	}
 
@@ -387,9 +411,10 @@ public:
 		CalleeViralInvoker<void> holder =
 			acquireReleaseThenYield(lock, occupancy);
 		sscl::co::Group group;
-		group.add(waiter);
 		group.add(holder);
+		group.add(waiter);
 		(void)co_await group.getAwaitAllSettlementsInvoker();
+		group.checkForAndReThrowGroupExceptions();
 		co_return;
 	}
 };
