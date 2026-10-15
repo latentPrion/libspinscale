@@ -9,6 +9,7 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -300,11 +301,13 @@ struct Group
 				return false;
 			}
 
-			/* We store away the coro_handle of the
-			 * group awaiter, and suspend that group awaiter.
+			/* We store away the coro_handle and awaiting-thread io_context of
+			 * the group awaiter, and suspend that group awaiter.
 			 */
 			this->parentGroup.s.rsrc.setCallerSchedHandleAndCondition(
-				groupAwaiterSchedHandle, AwaitingCondition::FIRST_SETTLED);
+				groupAwaiterSchedHandle,
+				AwaitingCondition::FIRST_SETTLED,
+				ComponentThread::getSelf()->getIoContext());
 
 			return true;
 		}
@@ -351,7 +354,9 @@ struct Group
 			}
 
 			this->parentGroup.s.rsrc.setCallerSchedHandleAndCondition(
-				groupAwaiterSchedHandle, AwaitingCondition::ALL_SETTLED);
+				groupAwaiterSchedHandle,
+				AwaitingCondition::ALL_SETTLED,
+				ComponentThread::getSelf()->getIoContext());
 
 			return true;
 		}
@@ -413,6 +418,8 @@ struct Group
 		bool isFirstSettlement = false;
 		bool isLastSettlement = false;
 		std::coroutine_handle<> groupAwaiterSchedHandleToWake = nullptr;
+		std::optional<std::reference_wrapper<boost::asio::io_context>>
+			groupAwaiterIoContextToWake;
 
 		{
 			sscl::SpinLock::Guard guard(s.lock);
@@ -467,6 +474,7 @@ struct Group
 					&& s.rsrc.currentAwaitingCondition == AwaitingCondition::ALL_SETTLED))
 			{
 				groupAwaiterSchedHandleToWake = s.rsrc.groupAwaiterSchedHandle;
+				groupAwaiterIoContextToWake = s.rsrc.groupAwaiterIoContext;
 
 				/** We only clear here and not in await_resume, because if
 				 * the caller hasn't already set it schedHandle by the time we're
@@ -508,9 +516,15 @@ struct Group
 			 * However, in order to ensure that we keep this adapter coro
 			 * method exception-free, we are forced to post() rather than
 			 * directly calling the handle.
+			 *
+			 * Post to the io_context captured at await_suspend (the thread that
+			 * co_awaited the group), not getSelf() at settlement time — member
+			 * adapters may have hopped (e.g. viral posting) so getSelf() is
+			 * often the callee.
 			 */
+			assert(groupAwaiterIoContextToWake.has_value());
 			boost::asio::post(
-				sscl::ComponentThread::getSelf()->getIoContext(),
+				groupAwaiterIoContextToWake->get(),
 				groupAwaiterSchedHandleToWake);
 		}
 
@@ -619,15 +633,18 @@ struct Group
 		void clearCallerSchedHandleState() noexcept
 		{
 			groupAwaiterSchedHandle = nullptr;
+			groupAwaiterIoContext.reset();
 			callerHasSetSchedHandle = false;
 			currentAwaitingCondition = AwaitingCondition::NONE;
 		}
 
 		void setCallerSchedHandleAndCondition(
 			std::coroutine_handle<> groupAwaiterSchedHandleIn,
-			AwaitingCondition awaitingCondition) noexcept
+			AwaitingCondition awaitingCondition,
+			boost::asio::io_context &awaiterIoContext) noexcept
 		{
 			groupAwaiterSchedHandle = groupAwaiterSchedHandleIn;
+			groupAwaiterIoContext = std::ref(awaiterIoContext);
 			callerHasSetSchedHandle = true;
 			currentAwaitingCondition = awaitingCondition;
 		}
@@ -635,6 +652,8 @@ struct Group
 		int firstSettledInvokerIdx = -1;
 		std::size_t nInvokersSettled = 0;
 		std::coroutine_handle<> groupAwaiterSchedHandle = nullptr;
+		std::optional<std::reference_wrapper<boost::asio::io_context>>
+			groupAwaiterIoContext;
 		bool callerHasSetSchedHandle = false;
 		/* calleWasReady*First* is an indelible record of what
 		 * occured during the first settlement's adapter's update.
