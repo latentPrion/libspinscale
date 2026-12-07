@@ -31,6 +31,10 @@ public:
 	 */
 	void waitForAsyncOperationCompleteOrIoContextStopped(void)
 	{
+		if (isAsyncOperationComplete.load(std::memory_order_acquire)) {
+			return;
+		}
+
 		for (;;)
 		{
 			io_context.run_one();
