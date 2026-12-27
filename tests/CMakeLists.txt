@@ -27,6 +27,10 @@ add_spinscale_gtest(spinscale_env_kv_store_tests
 	env_kv_store_test.cpp
 )
 
+add_spinscale_gtest(sequenceLock_tests
+	sequenceLock_tests.cpp
+)
+
 add_spinscale_gtest(qutex_tests
 	cps/qutex_tests.cpp
 )
