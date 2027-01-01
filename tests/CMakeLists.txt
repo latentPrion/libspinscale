@@ -63,6 +63,10 @@ add_spinscale_gtest(co_yield_tests
 	co/yield_tests.cpp
 )
 
+add_spinscale_gtest(coQutexReleaseHandleRebind_tests
+	co/coQutexReleaseHandleRebind_tests.cpp
+)
+
 add_spinscale_gtest(threadHarnessLifecycle_tests
 	support/threadHarnessLifecycle_tests.cpp
 )
