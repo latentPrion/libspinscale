@@ -1,13 +1,18 @@
 #ifndef CO_QUTEX_H
 #define CO_QUTEX_H
 
+#include <boostAsioLinkageFix.h>
+
 #include <config.h>
 #include <cassert>
 #include <coroutine>
 #include <deque>
+#include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 #ifdef CONFIG_LIBSSCL_DEBUG_CO
 #include <iostream>
@@ -18,6 +23,7 @@
 #include <boost/asio/post.hpp>
 
 #include <spinscale/componentThread.h>
+#include <spinscale/co/promiseChainLink.h>
 #include <spinscale/co/promiseChainWalker.h>
 #include <spinscale/spinLock.h>
 
@@ -158,8 +164,36 @@ private:
 class CoQutex::ReleaseHandle
 {
 public:
+	class RebindToCurrentCoroutineAwaitable
+	{
+	public:
+		explicit RebindToCurrentCoroutineAwaitable(
+			ReleaseHandle &releaseHandleIn) noexcept
+		: releaseHandle(releaseHandleIn)
+		{}
+
+		bool await_ready() noexcept { return false; }
+
+		template <typename Promise>
+		bool await_suspend(
+			std::coroutine_handle<Promise> destinationHandle)
+		{
+			static_assert(
+				std::is_base_of_v<PromiseChainLink, Promise>,
+				"CoQutex ReleaseHandle rebind requires a promise type derived from PromiseChainLink");
+
+			releaseHandle.rebindTo(destinationHandle.promise());
+			return false;
+		}
+
+		void await_resume() noexcept {}
+
+	private:
+		ReleaseHandle &releaseHandle;
+	};
+
 	ReleaseHandle(PromiseChainLink &promiseChainLinkIn, CoQutex &coQutexIn) noexcept
-	: promiseChainLink(promiseChainLinkIn),
+	: promiseChainLink(std::ref(promiseChainLinkIn)),
 	coQutex(coQutexIn)
 	{}
 
@@ -172,6 +206,7 @@ public:
 	armed(other.armed)
 	{
 		other.armed = false;
+		other.promiseChainLink.reset();
 	}
 
 	ReleaseHandle &operator=(ReleaseHandle &&other) noexcept = delete;
@@ -188,7 +223,8 @@ public:
 			{ return; }
 
 		armed = false;
-		promiseChainLink.removeAcquiredLock(coQutex);
+		promiseChainLink.value().get().removeAcquiredLock(coQutex);
+		promiseChainLink.reset();
 		coQutex.release();
 	}
 
@@ -197,8 +233,36 @@ public:
 		release();
 	}
 
+	void rebindTo(PromiseChainLink &destinationPromiseChainLink)
+	{
+		if (!armed) { return; }
+
+		PromiseChainLink &currentPromiseChainLink =
+			promiseChainLink.value().get();
+
+		if (&currentPromiseChainLink == &destinationPromiseChainLink) {
+			return;
+		}
+
+		if (destinationPromiseChainLink.holdsAcquiredLock(coQutex))
+		{
+			throw std::runtime_error(
+				std::string(__func__)
+				+ ": destination promise already holds this CoQutex");
+		}
+
+		currentPromiseChainLink.removeAcquiredLock(coQutex);
+		destinationPromiseChainLink.addAcquiredLock(coQutex);
+		promiseChainLink = std::ref(destinationPromiseChainLink);
+	}
+
+	RebindToCurrentCoroutineAwaitable rebindToCurrentCoroutineCReq() noexcept
+	{
+		return RebindToCurrentCoroutineAwaitable(*this);
+	}
+
 private:
-	PromiseChainLink &promiseChainLink;
+	std::optional<std::reference_wrapper<PromiseChainLink>> promiseChainLink;
 	CoQutex &coQutex;
 	bool armed = true;
 };
