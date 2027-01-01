@@ -68,6 +68,18 @@ public:
 	const ReturnValues<T> &completedReturnValues() const noexcept
 		{ return calleePromise.returnValues; }
 
+	PromiseType &calleePromiseObject() noexcept
+		{ return calleePromise; }
+
+	const PromiseType &calleePromiseObject() const noexcept
+		{ return calleePromise; }
+
+	PromiseChainLink *callerPromiseChainLink() noexcept
+		{ return calleePromise.callerPromiseChainLink(); }
+
+	const PromiseChainLink *callerPromiseChainLink() const noexcept
+		{ return calleePromise.callerPromiseChainLink(); }
+
 	auto await_resume()
 	{
 		calleePromise.postBackStatus.reset();
